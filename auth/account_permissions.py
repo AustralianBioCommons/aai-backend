@@ -31,15 +31,11 @@ def account_action_allowed(action: AccountActions, user: BiocommonsUser) -> bool
             case AccountActions.CHANGE_EMAIL:
                 return False
             case AccountActions.CHANGE_USERNAME:
-                # TODO: username change code currently assumes the
-                #   Auth0 DB connection, so disable for AAF for now
-                return False
+                return True
             case AccountActions.CHANGE_PASSWORD:
                 return False
             case AccountActions.CHANGE_NAME:
-                # TODO: Assuming we allow users to set their name and don't
-                #   auto-update from AAF
-                return True
+                return False
     logger.warning(f"Unexpected account type ({user.account_type})/action ({action}. Disallowing by default.")
     return False
 

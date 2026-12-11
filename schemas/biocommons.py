@@ -168,6 +168,13 @@ class BiocommonsUserAccountType(StrEnum):
     AAF = "aaf"
 
 
+class ProfileNameOverride(BaseModel):
+    name: str
+    given_name: str
+    family_name: str
+    picture: HttpUrl | None = None
+
+
 class BiocommonsUserMetadata(BaseModel):
     """
     User metadata we use for user-changeable data
@@ -176,6 +183,7 @@ class BiocommonsUserMetadata(BaseModel):
 
     bpa: Optional[BPAMetadata] = None
     sbp: Optional[SBPMetadata] = None
+    profile_name: ProfileNameOverride | None = None
 
 
 class OldEmailRecord(BaseModel):
@@ -406,9 +414,7 @@ class UserProfileData(BaseModel):
     name: str
     email: str
     email_verified: Optional[bool] = None
-    # Account type (AAF vs Auth0) so the portal can lock IdP-managed fields
-    # (name/password) and treat AAF users as email-verified.
-    account_type: BiocommonsUserAccountType = BiocommonsUserAccountType.AUTH0
+    account_type: BiocommonsUserAccountType
     username: BiocommonsUsername
     picture: str
     given_name: str | None = None
@@ -431,23 +437,19 @@ class UserProfileData(BaseModel):
         group_memberships = [UserProfileGroupData.from_group_membership(membership)
                              for membership in user.group_memberships
                              if membership.approval_status != ApprovalStatusEnum.REVOKED]
-        # AAF detection. The DB account_type is the durable signal, but fall back
-        # to the login itself: AAF-only users have an enterprise sub of the form
-        # "oidc|AAF|..." (linked users keep their DB account_type instead). This
-        # makes the profile resolve correctly even if the DB record predates the
-        # account_type logic.
-        is_aaf = (
-            user.account_type == BiocommonsUserAccountType.AAF
-            or "|AAF|" in (auth0_user_info.sub or "")
-        )
+        # An Auth0 subject can retain its AAF prefix after migration.
+        account_type = user.account_type
+        # The Auth0 session can still refer to the previous email after a change.
+        email_verified = auth0_user_info.email_verified
+        if auth0_user_info.email.casefold() != user.email.casefold():
+            email_verified = user.email_verified
         return cls(
             user_id=user.id,
             name=auth0_user_info.name,
             email=user.email,
-            # AAF emails are federation-verified; the Auth0/DB flag is unreliable
-            # for enterprise users (can't be set via Management API), so trust AAF.
-            email_verified=True if is_aaf else auth0_user_info.email_verified,
-            account_type=BiocommonsUserAccountType.AAF if is_aaf else user.account_type,
+            # The federation asserts the email address for current AAF accounts.
+            email_verified=account_type == BiocommonsUserAccountType.AAF or email_verified,
+            account_type=account_type,
             username=user.username,
             picture=auth0_user_info.picture,
             given_name=auth0_user_info.given_name,
