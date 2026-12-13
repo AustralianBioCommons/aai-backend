@@ -1,32 +1,33 @@
 import asyncio
-import hashlib
-import hmac
 import http
-import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Dict
 
-from botocore.exceptions import ClientError
-from fastapi import APIRouter, Body, Depends, HTTPException, Response, status
-from httpx import AsyncClient, HTTPStatusError
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response, status
+from httpx2 import AsyncClient, HTTPError, HTTPStatusError
 from loguru import logger
-from pydantic import AliasPath, AwareDatetime, BaseModel, Field
+from pydantic import AliasPath, AwareDatetime, BaseModel, Field, HttpUrl
 from pydantic import BaseModel as PydanticBaseModel
-from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
-from sqlmodel import Session, select
+from sqlmodel import Session
 from starlette.responses import RedirectResponse
 
+from auth.account_permissions import AccountActions, require_account_permission
 from auth.management import get_management_token
+from auth.otp import OTP_EXPIRATION_MINUTES, OneTimePassword
 from auth.ses import EmailService, get_email_service
-from auth.user_permissions import get_db_user, get_session_user, user_is_general_admin
+from auth.user_permissions import (
+    get_db_user,
+    get_db_user_or_404,
+    get_session_user,
+    user_is_general_admin,
+)
 from auth.validator import verify_action_token
 from auth0.client import Auth0Client, UpdateUserData, get_auth0_client
 from auth0.user_info import UserInfo, get_auth0_user_info
 from biocommons.bundles import BUNDLES, BiocommonsBundle
 from biocommons.emails import (
     compose_bundle_request_confirmation_email,
-    compose_email_change_otp_email,
     compose_group_approval_email,
     compose_welcome_email,
     format_first_name,
@@ -49,16 +50,23 @@ from dependencies.utils import request_time
 from register.tokens import validate_recaptcha
 from schemas.biocommons import (
     Auth0UserData,
-    BiocommonsAppMetadata,
+    BiocommonsAppMetadataUpdate,
     BiocommonsEmail,
     BiocommonsFirstName,
     BiocommonsLastName,
+    BiocommonsUserAccountType,
+    BiocommonsUserMetadata,
     BiocommonsUsername,
     PasswordChangeRequest,
+    ProfileNameOverride,
     UserProfileData,
 )
-from schemas.responses import FieldError, FieldErrorResponse
+from schemas.responses import AvailabilityResponse, FieldError, FieldErrorResponse
 from schemas.user import SessionUser
+from services.email_availability import (
+    check_email_conflict,
+    is_email_available_for_change,
+)
 from services.email_queue import enqueue_email
 from services.institutions import (
     check_australian_research_institution_email,
@@ -117,25 +125,6 @@ class EmailChangeContinueRequest(BaseModel):
     otp: Annotated[str, Field(min_length=1)]
 
 
-OTP_EXPIRATION_MINUTES = 10
-OTP_WINDOW_SECONDS = 60
-MAX_WINDOW_ATTEMPTS = 10
-MAX_TOTAL_ATTEMPTS = 10
-OTP_LENGTH = 6
-def _generate_otp_code() -> str:
-    return "".join(str(secrets.randbelow(10)) for _ in range(OTP_LENGTH))
-
-
-def _hash_otp(code: str) -> str:
-    return hashlib.sha256(code.encode("utf-8")).hexdigest()
-
-
-def _ensure_datetime_is_aware(value: datetime) -> datetime:
-    if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value
-
-
 async def get_user_data(
     user: SessionUser, settings: Annotated[Settings, Depends(get_settings)]
 ) -> Auth0UserData:
@@ -192,10 +181,25 @@ async def update_user_metadata(
 
 @router.get("/profile", response_model=UserProfileData)
 async def get_profile(
+    response: Response,
     user_info: Annotated[UserInfo, Depends(get_auth0_user_info)],
     db_user: Annotated[BiocommonsUser, Depends(get_db_user)],
+    user: Annotated[SessionUser, Depends(get_session_user)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ):
-    return UserProfileData.from_db_user(db_user, auth0_user_info=user_info)
+    response.headers["Cache-Control"] = "no-store"
+    profile = UserProfileData.from_db_user(db_user, auth0_user_info=user_info)
+    if db_user.account_type == BiocommonsUserAccountType.AUTH0 and db_user.id.startswith("oidc|AAF|"):
+        try:
+            metadata = (await get_user_data(user, settings)).user_metadata
+        except (HTTPException, HTTPError):
+            logger.warning("Could not load the saved profile name for {}", db_user.id)
+        else:
+            if metadata and metadata.profile_name:
+                return profile.model_copy(
+                    update=metadata.profile_name.model_dump(mode="json", exclude_none=True),
+                )
+    return profile
 
 
 @router.get("/platforms",
@@ -577,39 +581,22 @@ async def get_all_pending(
 )
 async def update_username(
     username: Annotated[BiocommonsUsername, Body(embed=True)],
-    user: Annotated[SessionUser, Depends(get_session_user)],
-    db_user: Annotated[BiocommonsUser, Depends(get_db_user)],
+    db_user: Annotated[BiocommonsUser, require_account_permission(AccountActions.CHANGE_USERNAME)],
     db_session: Annotated[Session, Depends(get_db_session)],
     auth0_client: Annotated[Auth0Client, Depends(get_auth0_client)],
     settings: Annotated[Settings, Depends(get_settings)],
     response: Response,
 ):
     """Update the username of the current user."""
-    # Check if username already exists in local database
-    existing_user = db_session.exec(
-        select(BiocommonsUser)
-        .where(
-            BiocommonsUser.username == username,
-            BiocommonsUser.id != user.access_token.sub,
-        )
-    ).first()
-
-    if existing_user:
-        response.status_code = 400
-        field_errors = [FieldError(field="username", message="Username is already taken")]
-        return FieldErrorResponse(
-            message="Username is already taken",
-            field_errors=field_errors
-        )
+    # Serialize username changes with account migration.
+    db_session.refresh(db_user, with_for_update=True)
 
     # Update database first, commit after Auth0 update succeeds
     try:
         db_user.update_username(username, updated_by=db_user, session=db_session, commit=False)
-        # Flush tro check constraints
-        db_session.flush()  # ensure constraints run and the UPDATE is issued, but not committed
+        db_session.flush()
     except (ValueError, IntegrityError):
         db_session.rollback()
-        logger.error(f"Database integrity error: username {username} already exists in database")
         response.status_code = 400
         field_errors = [FieldError(field="username", message="Username is already taken")]
         return FieldErrorResponse(
@@ -617,33 +604,54 @@ async def update_username(
             field_errors=field_errors
         )
 
-    # Update in Auth0 (need to include connection when updating username)
-    update_data = UpdateUserData(username=username, connection=settings.auth0_db_connection)
+    is_aaf = db_user.account_type == BiocommonsUserAccountType.AAF
+    stores_username_in_metadata = is_aaf or db_user.id.startswith("oidc|AAF|")
+    connection = settings.auth0_db_connection
     try:
-        resp = auth0_client.update_user(user_id=user.access_token.sub, update_data=update_data)
-    except HTTPStatusError as e:
-        logger.error(f"Error updating username in Auth0: {e}")
-        db_session.rollback()  # reverts the uncommitted username change
+        has_db_identity = True
+        if is_aaf:
+            auth0_user = auth0_client.get_user(user_id=db_user.id)
+            has_db_identity = any(
+                identity.provider == "auth0" and identity.connection == connection
+                for identity in auth0_user.identities
+            )
+        update_data = UpdateUserData(
+            username=username if has_db_identity else None,
+            connection=connection if has_db_identity else None,
+            app_metadata=(
+                BiocommonsAppMetadataUpdate(username=username)
+                if stores_username_in_metadata else None
+            ),
+        )
+        resp = auth0_client.update_user(user_id=db_user.id, update_data=update_data)
+    except (HTTPStatusError, ValueError) as exc:
+        db_session.rollback()
+        error = exc if isinstance(exc, HTTPStatusError) else exc.__cause__
+        if not isinstance(error, HTTPStatusError):
+            raise
 
+        logger.error(f"Error updating username in Auth0: {error}")
         response.status_code = 400
-        if e.response.status_code == 409:
+        if error.response.status_code == 409:
             field_errors = [FieldError(field="username", message="Username is already taken")]
             return FieldErrorResponse(
                 message="Username is already taken",
                 field_errors=field_errors
             )
-        if e.response.status_code == 400:
-            error_details = e.response.json()
+        if error.response.status_code == 400:
+            error_details = error.response.json()
             return FieldErrorResponse(
                 message=error_details.get("message", "Invalid username")
             )
-        if e.response.status_code in (401, 403):
+        if error.response.status_code in (401, 403):
             return FieldErrorResponse(
                 message="You do not have permission to update your username. Please try logging in again."
             )
         return FieldErrorResponse(message="Unknown error.")
 
     db_session.commit()
+    if stores_username_in_metadata:
+        return resp.model_copy(update={"username": username})
     return resp
 
 
@@ -654,31 +662,54 @@ class NameUpdateRequest(BaseModel):
 
 
 @router.post("/profile/name/update",
-             response_model=Auth0UserData)
+             response_model=Auth0UserData,
+             dependencies=[require_account_permission(AccountActions.CHANGE_NAME)])
 async def update_name(
     payload: Annotated[NameUpdateRequest, Body()],
     user: Annotated[SessionUser, Depends(get_session_user)],
     auth0_client: Annotated[Auth0Client, Depends(get_auth0_client)],
 ):
-    """Update the first name and last name for the current user."""
-    update_data = UpdateUserData()
-    update_data.given_name = payload.first_name
-    update_data.family_name = payload.last_name
-    update_data.name = f"{payload.first_name} {payload.last_name}"
+    """Update the current user's first and last name.
 
+    The permission check blocks edits for AAF accounts because the federation
+    manages their names. Auth0 accounts with a database primary identity use
+    the standard Auth0 name fields.
+
+    If a migrated Auth0 account retains an AAF primary identity, its root name
+    fields are read-only. Save the name in ``user_metadata.profile_name`` so
+    ``/me/profile`` can display it.
+    """
     # Update picture with Auth0 avatar using initials (ASCII only)
     first_initial = next((c.lower() for c in payload.first_name if c.isascii() and c.isalpha()), None)
     last_initial = next((c.lower() for c in payload.last_name if c.isascii() and c.isalpha()), None)
-
+    picture = None
     if first_initial and last_initial:
         initials = f"{first_initial}{last_initial}"
-        update_data.picture = f"https://ui-avatars.com/api/?name={initials}&background=random"
+        picture = HttpUrl(f"https://ui-avatars.com/api/?name={initials}&background=random")
+    profile_name = ProfileNameOverride(
+        name=f"{payload.first_name} {payload.last_name}",
+        given_name=payload.first_name,
+        family_name=payload.last_name,
+        picture=picture,
+    )
+    name_fields = profile_name.model_dump(exclude_none=True)
 
+    user_id = user.access_token.sub
     try:
-        return auth0_client.update_user(user_id=user.access_token.sub, update_data=update_data)
-    except HTTPStatusError as e:
-        logger.error(f"Error updating name: {e}")
-        if e.response.status_code in (401, 403):
+        if user_id.startswith("oidc|AAF|"):
+            # Auth0 keeps the AAF primary identity's root attributes read-only.
+            auth0_user = auth0_client.update_user(
+                user_id=user_id,
+                update_data=UpdateUserData(
+                    user_metadata=BiocommonsUserMetadata(profile_name=profile_name),
+                ),
+            )
+            return auth0_user.model_copy(update=name_fields)
+        return auth0_client.update_user(user_id=user_id, update_data=UpdateUserData(**name_fields))
+    except (HTTPStatusError, ValueError) as exc:
+        logger.error(f"Error updating name: {exc}")
+        error = exc if isinstance(exc, HTTPStatusError) else exc.__cause__
+        if isinstance(error, HTTPStatusError) and error.response.status_code in (401, 403):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="You do not have permission to update your name. Please try logging in again."
@@ -689,12 +720,30 @@ async def update_name(
         )
 
 
+@router.get("/profile/email/check-availability", response_model=AvailabilityResponse)
+async def check_profile_email_availability(
+    email: Annotated[BiocommonsEmail, Query()],
+    db_user: Annotated[BiocommonsUser, Depends(get_db_user_or_404)],
+    db_session: Annotated[Session, Depends(get_db_session)],
+):
+    """Check an email before choosing an email-change or migration flow."""
+    if not is_email_available_for_change(
+        email, current_user_id=db_user.id, session=db_session,
+    ):
+        return AvailabilityResponse(
+            available=False,
+            field_errors=[FieldError(field="email", message="Email is already in use by another user")],
+        )
+    return AvailabilityResponse(available=True)
+
+
 @router.post(
     "/profile/email/update",
     responses={
         200: {"model": dict},
         400: {"model": FieldErrorResponse},
     },
+    dependencies=[require_account_permission(AccountActions.CHANGE_EMAIL)]
 )
 async def update_email(
     payload: Annotated[EmailChangeRequest, Body()],
@@ -705,13 +754,9 @@ async def update_email(
     response: Response,
 ):
     """Start an email change by sending an OTP to the requested address."""
-    conflicting_user = BiocommonsUser.get_by_email(
-        email=str(payload.email),
-        session=db_session,
-        case_insensitive=True,
-        exclude_user_id=user.access_token.sub,
-    )
-    if conflicting_user is not None:
+    if not is_email_available_for_change(
+        payload.email, current_user_id=user.access_token.sub, session=db_session,
+    ):
         response.status_code = 400
         field_errors = [FieldError(field="email", message="Email is already in use by another user")]
         return FieldErrorResponse(
@@ -720,22 +765,14 @@ async def update_email(
         )
     now = datetime.now(timezone.utc)
     # Clear existing OTPs
-    db_session.exec(
-        update(EmailChangeOtp)
-        .where(
-            EmailChangeOtp.user_id == user.access_token.sub,
-            EmailChangeOtp.is_active.is_(True),
-        )
-    .values(is_active=False)
-    )
-
+    EmailChangeOtp.clear_user_otps(user_id=user.access_token.sub, session=db_session)
     db_session.commit()
 
-    code = _generate_otp_code()
+    otp = OneTimePassword.generate()
     otp_entry = EmailChangeOtp(
         user_id=user.access_token.sub,
         target_email=payload.email,
-        otp_hash=_hash_otp(code),
+        otp_hash=otp.hash,
         created_at=now,
         expires_at=now + timedelta(minutes=OTP_EXPIRATION_MINUTES),
         window_start=now,
@@ -743,28 +780,19 @@ async def update_email(
     db_session.add(otp_entry)
     db_session.commit()
 
-    try:
-        subject, body_html = compose_email_change_otp_email(
-            code=code,
-            target_email=payload.email,
-            expiration_minutes=OTP_EXPIRATION_MINUTES,
-            portal_url=settings.aai_portal_url or "",
-        )
-        email_service.send(
-            to_address=payload.email,
-            subject=subject,
-            body_html=body_html,
-            settings=settings,
-        )
-    except ClientError as exc:
-        message = exc.response.get("Error", {}).get("Message") or str(exc)
-        logger.error("Failed to send OTP email via SES: {}", message)
-        raise
+    email_service.send_email_change_otp(
+        code=otp.code,
+        target_email=payload.email,
+        expiration_minutes=OTP_EXPIRATION_MINUTES,
+        settings=settings
+    )
+
     return {"message": "OTP sent to the requested email address."}
 
 
 @router.post("/profile/email/continue",
-             response_model=Auth0UserData)
+             response_model=Auth0UserData,
+             dependencies=[require_account_permission(AccountActions.CHANGE_EMAIL)])
 async def continue_email_update(
     payload: Annotated[EmailChangeContinueRequest, Body()],
     user: Annotated[SessionUser, Depends(get_session_user)],
@@ -775,59 +803,15 @@ async def continue_email_update(
 ):
     """Complete an email change by validating the OTP and updating Auth0."""
     now = datetime.now(timezone.utc)
-    otp_entry = EmailChangeOtp.get_latest_active_for_user(
-        db_session,
-        user.access_token.sub,
+    otp_entry = EmailChangeOtp.verify_for_user(
+        db_session, user_id=user.access_token.sub, code=payload.otp, now=now,
     )
-    if otp_entry is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No pending email change request exists.",
-        )
 
-    expires_at = _ensure_datetime_is_aware(otp_entry.expires_at)
-    if expires_at < now:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No pending email change request exists.",
-        )
-
-    if otp_entry.total_attempts >= MAX_TOTAL_ATTEMPTS:
-        otp_entry.is_active = False
-        db_session.add(otp_entry)
-        db_session.commit()
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Too many verification attempts. Try again later.",
-        )
-    provided_hash = _hash_otp(payload.otp)
-    if not hmac.compare_digest(otp_entry.otp_hash, provided_hash):
-        otp_entry.total_attempts += 1
-        if otp_entry.total_attempts >= MAX_TOTAL_ATTEMPTS:
-            otp_entry.is_active = False
-        db_session.add(otp_entry)
-        db_session.commit()
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid OTP.",
-        )
-
-    conflicting_user = BiocommonsUser.get_by_email(
-        email=otp_entry.target_email,
+    check_email_conflict(
+        current_user_id=user.access_token.sub,
+        new_email=otp_entry.target_email,
         session=db_session,
-        case_insensitive=True,
-        exclude_user_id=user.access_token.sub,
     )
-    if conflicting_user is not None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Email is already in use by another user.",
-        )
-
-    otp_entry.is_active = False
-    otp_entry.total_attempts += 1
-    db_session.add(otp_entry)
-    db_session.commit()
 
     update_data = UpdateUserData(
         email=otp_entry.target_email,
@@ -835,6 +819,10 @@ async def continue_email_update(
         connection=settings.auth0_db_connection,
     )
     resp = auth0_client.update_user(user_id=user.access_token.sub, update_data=update_data)
+    if db_user.id.startswith("oidc|AAF|"):
+        # The response still describes the AAF primary identity's email.
+        resp = resp.model_copy(update={"email": update_data.email, "email_verified": True})
+    otp_entry.consume(db_session)
 
     db_user.update_email(
         new_email=resp.email,
@@ -913,6 +901,7 @@ async def _revoke_sbp_if_non_institutional(
 )
 async def change_password(
     payload: PasswordChangeRequest,
+    db_user: Annotated[BiocommonsUser, require_account_permission(AccountActions.CHANGE_PASSWORD)],
     session_user: Annotated[SessionUser, Depends(get_session_user)],
     settings: Annotated[Settings, Depends(get_settings)],
     auth0_client: Annotated[Auth0Client, Depends(get_auth0_client)],
@@ -928,7 +917,9 @@ async def change_password(
             message="Password changes are not supported for this account."
         )
 
-    current_password_ok = auth0_client.check_user_password(auth0_user.username, password=payload.current_password, settings=settings)
+    # A linked database identity can keep an AAF primary ID and its old email.
+    identifier = db_user.email if db_user.id.startswith("oidc|AAF|") else auth0_user.email
+    current_password_ok = auth0_client.check_user_password(identifier, password=payload.current_password, settings=settings)
     if not current_password_ok:
         response.status_code = 400
         field_errors = [FieldError(field="currentPassword", message="Current password is incorrect")]
@@ -1058,7 +1049,7 @@ def finish_migrate_password(state: str,
         raise HTTPException(status_code=400, detail=f"Invalid session token: {e}")
     # NOTE: due to the way the update user endpoint works (app_metadata is merged, not replaced),
     #  this should not overwrite existing app_metadata
-    updated_metadata = BiocommonsAppMetadata(user_needs_migration=False)
+    updated_metadata = BiocommonsAppMetadataUpdate(user_needs_migration=False)
     logger.info(f"Updating app_metadata for user: {user_id}")
     auth0_client.update_user(user_id=user_id, update_data=UpdateUserData(app_metadata=updated_metadata))
 

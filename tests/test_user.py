@@ -2,11 +2,12 @@ import hashlib
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from unittest.mock import AsyncMock, MagicMock
+from urllib.parse import parse_qs
 
 import pytest
 import respx
 from fastapi import HTTPException
-from httpx import HTTPStatusError, Request, Response
+from httpx2 import HTTPStatusError, Request, Response
 from sqlmodel import Session, select
 
 from db.models import (
@@ -24,7 +25,11 @@ from db.types import (
     PlatformEnum,
 )
 from routers.user import get_user_data, update_user_metadata
-from schemas.biocommons import Auth0Identity, BiocommonsAppMetadata
+from schemas.biocommons import (
+    Auth0Identity,
+    Auth0ReadAppMetadata,
+    BiocommonsAppMetadata,
+)
 from tests.datagen import (
     AccessTokenPayloadFactory,
     Auth0UserDataFactory,
@@ -159,6 +164,7 @@ async def test_update_user_metadata_handles_responses(mocker, mock_settings, sta
         "/me/groups/approved",
         "/me/groups/pending",
         "/me/all/pending",
+        "/me/profile/email/check-availability?email=new@example.com",
     ],
 )
 def test_endpoints_require_auth(endpoint, test_client):
@@ -909,10 +915,76 @@ def test_get_admin_groups(test_client, test_db_session, mocker, persistent_facto
     assert invalid_group.group_id not in returned_ids
 
 
-def test_update_username(test_client, test_db_session, mocker, persistent_factories):
-    user = BiocommonsUserFactory.create_sync(username="old_username")
-    mock_data = Auth0UserDataFactory.build(sub=user.id, username="new_username")
-    mocker.patch("routers.user.Auth0Client.update_user", return_value=mock_data)
+@pytest.mark.parametrize(
+    ["endpoint", "payload"],
+    [
+        ("/me/profile/email/update", {"email": "new@example.com"}),
+        ("/me/profile/email/continue", {"otp": "123456"}),
+        ("/me/profile/name/update", {"first_name": "Jane", "last_name": "Smith"}),
+        (
+            "/me/profile/password/update",
+            {
+                "current_password": "CurrentPass123!",
+                "new_password": "NewPass123!",
+            },
+        ),
+    ],
+)
+def test_profile_update_endpoints_disallowed_for_aaf_accounts(
+    endpoint,
+    payload,
+    test_client,
+    test_db_session,
+    mocker,
+    persistent_factories,
+):
+    user = BiocommonsUserFactory.create_sync(account_type="aaf")
+    test_db_session.commit()
+    _act_as_user(mocker, user)
+
+    response = test_client.post(
+        endpoint,
+        headers={"Authorization": "Bearer valid_token"},
+        json=payload,
+    )
+
+    assert response.status_code == HTTPStatus.FORBIDDEN
+    assert response.json() == {
+        "detail": "You do not have permission to perform this action."
+    }
+
+
+@pytest.mark.parametrize(
+    ("account_type", "user_id", "has_db_identity"),
+    [
+        ("auth0", "auth0|username-change", True),
+        ("auth0", "oidc|AAF|username-change", True),
+        ("aaf", "oidc|AAF|username-change", False),
+        ("aaf", "auth0|username-change", True),
+    ],
+)
+def test_update_username(
+    test_client, test_db_session, mocker, persistent_factories, mock_auth0_client,
+    mock_settings, account_type, user_id, has_db_identity,
+):
+    user = BiocommonsUserFactory.create_sync(
+        id=user_id, username="old_username", account_type=account_type,
+    )
+    identities = []
+    if has_db_identity:
+        identities.append(Auth0Identity(
+            connection=mock_settings.auth0_db_connection,
+            provider="auth0",
+            user_id="database-user",
+            isSocial=False,
+        ))
+    auth0_user = Auth0UserDataFactory.build(
+        user_id=user.id,
+        username="new_username" if user_id.startswith("auth0|") and has_db_identity else None,
+        identities=identities,
+    )
+    mock_auth0_client.get_user.return_value = auth0_user
+    mock_auth0_client.update_user.return_value = auth0_user
     _act_as_user(mocker, user)
     response = test_client.post(
         "/me/profile/username/update",
@@ -924,6 +996,13 @@ def test_update_username(test_client, test_db_session, mocker, persistent_factor
     assert data["username"] == "new_username"
     test_db_session.refresh(user)
     assert user.username == "new_username"
+    update_data = mock_auth0_client.update_user.call_args.kwargs["update_data"]
+    assert update_data.username == ("new_username" if has_db_identity else None)
+    assert update_data.connection == (mock_settings.auth0_db_connection if has_db_identity else None)
+    if account_type == "aaf" or user_id.startswith("oidc|AAF|"):
+        assert update_data.app_metadata.username == "new_username"
+    else:
+        assert update_data.app_metadata is None
 
 
 def test_update_username_auth0_error(test_client, test_db_session, mocker, persistent_factories):
@@ -1005,6 +1084,107 @@ def test_update_name_requires_both_fields(test_client, mocker, persistent_factor
     # FastAPI will return validation error for missing required fields
 
 
+def test_migrated_aaf_primary_user_can_change_profile_name(
+    test_client, mocker, persistent_factories, mock_auth0_client,
+):
+    user = BiocommonsUserFactory.create_sync(
+        id="oidc|AAF|migrated", account_type="auth0", email="new@example.com",
+    )
+    _act_as_user(mocker, user)
+    federated_profile = UserInfoFactory.build(
+        sub=user.id, name="Federated Name", email="old@example.edu.au",
+    )
+    auth0_user = Auth0UserDataFactory.build(user_id=user.id, name=federated_profile.name)
+    mock_auth0_client.update_user.return_value = auth0_user
+    mocker.patch("routers.user.get_user_data", new=AsyncMock(return_value=auth0_user))
+    headers = {"Authorization": "Bearer valid_token"}
+
+    response = test_client.post(
+        "/me/profile/name/update",
+        headers=headers,
+        json={"first_name": "Jane", "last_name": "Smith"},
+    )
+
+    assert response.status_code == 200
+    update_data = mock_auth0_client.update_user.call_args.kwargs["update_data"]
+    assert update_data.name is None
+    auth0_user.user_metadata = update_data.user_metadata
+    with respx.mock:
+        respx.get("https://mock-domain/userinfo").mock(
+            return_value=Response(200, json=federated_profile.model_dump(mode="json"))
+        )
+        profile = test_client.get("/me/profile", headers=headers)
+
+    assert profile.status_code == 200
+    assert profile.json()["account_type"] == "auth0"
+    assert profile.json()["name"] == "Jane Smith"
+    assert profile.json()["given_name"] == "Jane"
+    assert profile.json()["family_name"] == "Smith"
+
+
+@pytest.mark.parametrize("account_type", ["auth0", "aaf"])
+@pytest.mark.parametrize(
+    "email, is_deleted, available",
+    [
+        ("new@example.com", False, True),
+        ("USER@EXAMPLE.COM", False, True),
+        ("TAKEN@EXAMPLE.COM", False, False),
+        ("TAKEN@EXAMPLE.COM", True, False),
+    ],
+)
+def test_profile_email_availability(
+    test_client, test_db_session, mocker, persistent_factories,
+    account_type, email, is_deleted, available,
+):
+    user = BiocommonsUserFactory.create_sync(email="user@example.com", account_type=account_type)
+    BiocommonsUserFactory.create_sync(email="taken@example.com", is_deleted=is_deleted)
+    test_db_session.commit()
+    _act_as_user(mocker, user)
+
+    response = test_client.get(
+        "/me/profile/email/check-availability",
+        headers={"Authorization": "Bearer valid_token"},
+        params={"email": email},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "available": available,
+        "field_errors": [] if available else [
+            {"field": "email", "message": "Email is already in use by another user"},
+        ],
+    }
+    assert test_db_session.exec(select(EmailChangeOtp)).all() == []
+
+
+def test_profile_email_availability_requires_existing_account(
+    test_client, test_db_session, mock_auth_token,
+):
+    response = test_client.get(
+        "/me/profile/email/check-availability",
+        headers={"Authorization": "Bearer valid_token"},
+        params={"email": "new@example.com"},
+    )
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "User not found"}
+
+
+def test_profile_email_availability_rejects_invalid_email(
+    test_client, test_db_session, mocker, persistent_factories,
+):
+    user = BiocommonsUserFactory.create_sync()
+    _act_as_user(mocker, user)
+
+    response = test_client.get(
+        "/me/profile/email/check-availability",
+        headers={"Authorization": "Bearer valid_token"},
+        params={"email": "invalid"},
+    )
+
+    assert response.status_code == 422
+
+
 def test_email_update_sends_otp(test_client, test_db_session, mocker, persistent_factories, mock_email_service):
     user = BiocommonsUserFactory.create_sync(email="old@example.com", email_verified=True)
     test_db_session.flush()
@@ -1029,11 +1209,25 @@ def test_email_update_sends_otp(test_client, test_db_session, mocker, persistent
     assert spy.call_count == 1
 
 
-def test_email_update_rejects_duplicate_email(test_client, test_db_session, mocker, persistent_factories, mock_email_service):
+@pytest.mark.parametrize("is_deleted", [False, True])
+def test_email_update_rejects_email_claimed_after_availability_check(
+    test_client, test_db_session, mocker, persistent_factories, mock_email_service, is_deleted,
+):
     user = BiocommonsUserFactory.create_sync(email="user1@example.com", email_verified=True)
-    _ = BiocommonsUserFactory.create_sync(email="existing@example.com", email_verified=True)
-    test_db_session.flush()
     _act_as_user(mocker, user)
+
+    availability = test_client.get(
+        "/me/profile/email/check-availability",
+        headers={"Authorization": "Bearer valid_token"},
+        params={"email": "existing@example.com"},
+    )
+    assert availability.status_code == 200
+    assert availability.json()["available"] is True
+
+    BiocommonsUserFactory.create_sync(
+        email="EXISTING@EXAMPLE.COM", email_verified=True, is_deleted=is_deleted,
+    )
+    test_db_session.commit()
 
     response = test_client.post(
         "/me/profile/email/update",
@@ -1049,8 +1243,42 @@ def test_email_update_rejects_duplicate_email(test_client, test_db_session, mock
     assert data["field_errors"][0]["message"] == "Email is already in use by another user"
 
 
-def test_email_continue_updates_user(test_client, test_db_session, mocker, persistent_factories):
+def test_email_continue_rejects_email_claimed_after_otp_sent(
+    test_client, test_db_session, mocker, persistent_factories, mock_auth0_client,
+):
     user = BiocommonsUserFactory.create_sync(email="old@example.com", email_verified=True)
+    _act_as_user(mocker, user)
+    now = datetime.now(timezone.utc)
+    otp_entry = EmailChangeOtp(
+        user_id=user.id,
+        target_email="new@example.com",
+        otp_hash=hashlib.sha256(b"123456").hexdigest(),
+        created_at=now,
+        expires_at=now + timedelta(minutes=10),
+        window_start=now,
+    )
+    test_db_session.add(otp_entry)
+    test_db_session.commit()
+    BiocommonsUserFactory.create_sync(email="NEW@EXAMPLE.COM")
+
+    response = test_client.post(
+        "/me/profile/email/continue",
+        headers={"Authorization": "Bearer valid_token"},
+        json={"otp": "123456"},
+    )
+
+    assert response.status_code == 409
+    assert response.json() == {"detail": "Email is already in use by another user"}
+    mock_auth0_client.update_user.assert_not_called()
+    test_db_session.refresh(user)
+    test_db_session.refresh(otp_entry)
+    assert user.email == "old@example.com"
+    assert otp_entry.is_active
+
+
+@pytest.mark.parametrize("user_id", ["auth0|email-change", "oidc|AAF|email-change"])
+def test_email_continue_updates_user(test_client, test_db_session, mocker, persistent_factories, user_id):
+    user = BiocommonsUserFactory.create_sync(id=user_id, email="old@example.com", email_verified=True)
     test_db_session.flush()
     _act_as_user(mocker, user)
 
@@ -1068,16 +1296,17 @@ def test_email_continue_updates_user(test_client, test_db_session, mocker, persi
     test_db_session.add(otp_entry)
     test_db_session.commit()
 
+    has_aaf_primary = user_id.startswith("oidc|AAF|")
     updated_user = Auth0UserDataFactory.build(
-        sub=user.id,
-        email="new@example.com",
-        email_verified=True,
-        app_metadata=BiocommonsAppMetadata(registration_from="biocommons"),
+        user_id=user.id,
+        email="institutional@example.edu.au" if has_aaf_primary else "new@example.com",
+        email_verified=not has_aaf_primary,
+        app_metadata=Auth0ReadAppMetadata(registration_from="biocommons", account_type="auth0"),
     )
     current_auth0_user = Auth0UserDataFactory.build(
         sub=user.id,
         email=user.email,
-        app_metadata=BiocommonsAppMetadata(registration_from="biocommons"),
+        app_metadata=Auth0ReadAppMetadata(registration_from="biocommons", account_type="auth0"),
     )
     mocker.patch("routers.user.Auth0Client.update_user", return_value=updated_user)
     mocker.patch("routers.user.Auth0Client.get_user", return_value=current_auth0_user)
@@ -1156,7 +1385,7 @@ def _setup_email_change_with_sbp(
         sub=user.id,
         email=new_email,
         email_verified=True,
-        app_metadata=BiocommonsAppMetadata(registration_from="biocommons"),
+        app_metadata=Auth0ReadAppMetadata(registration_from="biocommons"),
     )
     mock_auth0_client.update_user.return_value = updated_user
     mock_auth0_client.get_role_by_name.return_value = MagicMock(id="role_sbp")
@@ -1269,14 +1498,18 @@ def _mock_password_change_user(mocker, db_user, connection: str = "Username-Pass
     return auth0_user
 
 
-def test_change_password_success(test_client, test_db_session, mocker, persistent_factories):
+@pytest.mark.parametrize("user_id", ["auth0|password-change", "oidc|AAF|password-change"])
+def test_change_password_success(test_client, test_db_session, mocker, persistent_factories, user_id):
     """Password change succeeds when Auth0 accepts the new password."""
-    user = BiocommonsUserFactory.create_sync(email="test@example.com")
+    user = BiocommonsUserFactory.create_sync(id=user_id, email="test@example.com")
     test_db_session.flush()
-    auth0_user =  _mock_password_change_user(mocker, user)
+    auth0_user = _mock_password_change_user(mocker, user)
+    if user_id.startswith("oidc|AAF|"):
+        auth0_user.username = None
+        auth0_user.email = "old@example.edu.au"
 
     with respx.mock:
-        respx.post("https://mock-domain/oauth/token").mock(
+        password_grant = respx.post("https://mock-domain/oauth/token").mock(
             return_value=Response(200, json={"access_token": "access", "token_type": "Bearer"})
         )
         respx.patch(f"https://mock-domain/api/v2/users/{user.id}").mock(
@@ -1293,6 +1526,7 @@ def test_change_password_success(test_client, test_db_session, mocker, persisten
         )
 
     assert response.status_code == 200
+    assert parse_qs(password_grant.calls.last.request.content.decode())["username"] == [user.email]
 
 
 def test_change_password_invalid_current_password(test_client, test_db_session, mocker, persistent_factories):
