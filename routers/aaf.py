@@ -97,6 +97,7 @@ def link_aaf_account(
         raise HTTPException(status_code=HTTPStatus.NOT_FOUND, detail="Couldn't get AAF provider information")
 
     db_user = BiocommonsUser.get_by_id_or_404(db_user_id, session=session)
+    session.refresh(db_user, with_for_update=True)
     if db_user.account_type == BiocommonsUserAccountType.AAF and db_user.other_user_id == aaf_user_id:
         logger.info("AAF account already linked, skipping re-link")
         return aaf_identity
@@ -119,6 +120,7 @@ def link_aaf_account(
             update_data=UpdateUserData(
                 app_metadata=BiocommonsAppMetadataUpdate(
                     account_type=BiocommonsUserAccountType.AAF,
+                    username=db_user.username,
                     linking_completed=True,
                     linking_completed_at=now
                 ),
@@ -633,6 +635,7 @@ def migrate_aaf_to_auth0(
 
 def finalize_auth0_migration_identity(
     migration: AccountMigrationRequest, auth0_client: Auth0Client, settings: Settings,
+    *, username: str,
 ) -> None:
     """Link a newly created DB identity if needed, then enable database login."""
     source = auth0_client.get_user(user_id=migration.user_id)
@@ -654,6 +657,11 @@ def finalize_auth0_migration_identity(
                          if identity.provider == "auth0" and identity.connection == settings.auth0_db_connection]
         if marker is None or marker.user_id != source.user_id or target.email.lower() != migration.new_email.lower() or len(db_identities) != 1:
             raise HTTPException(status_code=409, detail="Migration database identity does not match this account.")
+        # The AAF username can change while this database identity awaits verification.
+        if target.username != username:
+            auth0_client.update_user(target.user_id, UpdateUserData(
+                username=username, connection=settings.auth0_db_connection,
+            ))
         auth0_client.update_user(target.user_id, UpdateUserData(
             email_verified=True, verify_email=False, connection=settings.auth0_db_connection,
         ))
@@ -699,7 +707,7 @@ async def complete_aaf_to_auth0_migration(
     )
     check_email_conflict(current_user_id=db_user.id, new_email=migration.new_email, session=session)
     try:
-        finalize_auth0_migration_identity(migration, auth0_client, settings)
+        finalize_auth0_migration_identity(migration, auth0_client, settings, username=db_user.username)
     except (ValueError, httpx2.HTTPError) as exc:
         session.rollback()
         raise HTTPException(status_code=502, detail="Failed to finalize migration in Auth0. Please retry.") from exc

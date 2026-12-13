@@ -163,13 +163,14 @@ def test_user_profile_data_aaf_by_account_type(test_db_session, persistent_facto
     assert profile.email_verified is True
 
 
-def test_user_profile_data_aaf_by_sub_fallback(test_db_session, persistent_factories):
-    """An AAF-only login (sub 'oidc|AAF|...') resolves as AAF even if the DB record
-    still says auth0, and is reported as email-verified."""
-    auth0_user = UserInfoFactory.build(sub="oidc|AAF|abc123", email_verified=False)
+def test_user_profile_data_uses_migrated_account_type(test_db_session, persistent_factories):
+    auth0_user = UserInfoFactory.build(
+        sub="oidc|AAF|abc123", email="aaf@example.edu.au", email_verified=False,
+    )
     db_user = BiocommonsUserFactory.create_sync(
         id="oidc|AAF|abc123",
-        email="aaf@example.edu.au",
+        email="migrated@example.com",
+        email_verified=True,
         username="aaf-user",
         account_type=BiocommonsUserAccountType.AUTH0,
         platform_memberships=[],
@@ -180,13 +181,16 @@ def test_user_profile_data_aaf_by_sub_fallback(test_db_session, persistent_facto
 
     profile = UserProfileData.from_db_user(db_user, auth0_user)
 
-    assert profile.account_type == BiocommonsUserAccountType.AAF
+    assert profile.account_type == BiocommonsUserAccountType.AUTH0
+    assert profile.email == db_user.email
     assert profile.email_verified is True
 
 
 def test_user_profile_data_non_aaf_keeps_real_verified_status(test_db_session, persistent_factories):
     """A regular Auth0 user keeps their real (unverified) email status."""
-    auth0_user = UserInfoFactory.build(sub="auth0|regular", email_verified=False)
+    auth0_user = UserInfoFactory.build(
+        sub="auth0|regular", email="regular@example.com", email_verified=False,
+    )
     db_user = BiocommonsUserFactory.create_sync(
         id="auth0|regular",
         email="regular@example.com",

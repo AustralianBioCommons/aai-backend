@@ -16,6 +16,7 @@ from schemas.biocommons import (
     BiocommonsAppMetadataUpdate,
     BiocommonsPassword,
     BiocommonsRegisterData,
+    BiocommonsUserMetadata,
 )
 
 logger = logging.getLogger("uvicorn.error")
@@ -148,6 +149,7 @@ class UpdateUserData(BaseModel):
     _connection_required_fields = ["email", "email_verified", "password", "username"]
     # NOTE: app_metadata will be merged instead of replaced when updating
     app_metadata: Optional[BiocommonsAppMetadataUpdate] = None
+    user_metadata: BiocommonsUserMetadata | None = None
     blocked: Optional[bool] = None
     email: Optional[EmailStr] = None
     email_verified: Optional[bool] = None

@@ -366,6 +366,19 @@ def sync_one_user(
             live_lookup_delay_seconds=live_lookup_delay_seconds,
         )
 
+    if (
+        user is not None
+        and record.account_type == BiocommonsUserAccountType.AUTH0
+        and record.aaf_only is False
+        and record.user_id.startswith("oidc|AAF|")
+    ):
+        # The root fields still describe the primary AAF identity.
+        record = record.model_copy(update={
+            "email": user.email,
+            "email_verified": user.email_verified,
+            "username": record.metadata_username or record.username,
+        })
+
     policy = get_user_sync_policy(record.account_type)
 
     if record.blocked:
@@ -871,7 +884,10 @@ def _coerce_auth0_account_type(
         user.app_metadata.account_type == BiocommonsUserAccountType.AUTH0
         and (
             user.app_metadata.aaf_only is True
-            or user.app_metadata.aaf_registration_complete is True
+            or (
+                user.app_metadata.aaf_only is None
+                and user.app_metadata.aaf_registration_complete is True
+            )
         )
     ):
         return BiocommonsUserAccountType.AAF

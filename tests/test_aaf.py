@@ -44,6 +44,7 @@ def aaf_migration_account(
     current_user = Auth0UserDataFactory.build(
         user_id=db_user.id,
         email=db_user.email,
+        username=db_user.username,
         identities=[
             Auth0Identity(connection="AAF", provider="oidc", user_id="aaf-user", isSocial=False),
             Auth0Identity(
@@ -66,7 +67,7 @@ def aaf_migration_account(
     def update_user(user_id, update_data):
         target = remote_users[user_id]
         if target.user_id.startswith("auth0|"):
-            for field in ("email", "email_verified"):
+            for field in ("email", "email_verified", "username"):
                 value = getattr(update_data, field)
                 if value is not None:
                     setattr(target, field, value)
@@ -82,6 +83,7 @@ def aaf_migration_account(
     def create_user(user, verify_email):
         target = Auth0UserDataFactory.build(
             user_id="auth0|new-database-user", email=user.email,
+            username=user.username,
             blocked=user.blocked, email_verified=user.email_verified,
             app_metadata=user.app_metadata.model_dump(),
             identities=[Auth0Identity(connection=user.connection, provider="auth0", user_id="new-database-user", isSocial=False)],
@@ -504,6 +506,26 @@ def test_complete_aaf_to_auth0_migration(test_client, test_db_session, started_a
     assert last_update.blocked is False
     assert last_update.verify_email is False
     assert test_client.post("/aaf/migrate/aaf-to-auth0/complete", json=payload).status_code == HTTPStatus.BAD_REQUEST
+
+
+def test_aaf_to_auth0_migration_keeps_username_changed_before_verification(
+    test_client, test_db_session, started_auth0_migration, mock_auth0_client,
+):
+    db_user, source, payload = started_auth0_migration
+    username = "changed_during_migration"
+    updated = test_client.post("/me/profile/username/update", json={"username": username})
+    assert updated.status_code == HTTPStatus.OK
+    assert source.app_metadata.username == username
+
+    completed = test_client.post("/aaf/migrate/aaf-to-auth0/complete", json=payload)
+    assert completed.status_code == HTTPStatus.OK
+    test_db_session.refresh(db_user)
+    assert db_user.username == username
+    update_payloads = [
+        call.kwargs["update_data"] if call.kwargs else call.args[1]
+        for call in mock_auth0_client.update_user.call_args_list
+    ]
+    assert [update.username for update in update_payloads if update.username] == [username]
 
 
 @pytest.mark.parametrize("invalid", ["code", "otp_expired", "migration_expired", "direction", "email", "user", "attempts"])

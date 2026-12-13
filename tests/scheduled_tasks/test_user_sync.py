@@ -9,6 +9,7 @@ from sqlmodel import select
 from db.models import AccountMigrationRequest, BiocommonsUser, BiocommonsUserHistory
 from scheduled_tasks.sync.users import (
     Auth0ExportIdentityIndex,
+    UserSyncAction,
     UserSyncRecord,
     UserSyncType,
     format_auth0_identity_id,
@@ -16,6 +17,7 @@ from scheduled_tasks.sync.users import (
     normalize_exported_user,
     soft_delete_users_missing_from_auth0,
     sync_exported_users,
+    sync_one_user,
     sync_users_from_records,
     user_exists_in_auth0,
 )
@@ -177,6 +179,50 @@ def test_normalize_auth0_user_uses_metadata_username_for_aaf_only_user():
     assert record.sync_type == UserSyncType.AAF_ONLY
     assert record.username == "aaf_only"
     assert record.metadata_username == "aaf_only"
+
+
+@pytest.mark.parametrize("source", ["export", "live"])
+def test_sync_preserves_migrated_aaf_primary_account(
+    test_db_session, persistent_factories, source,
+):
+    user = BiocommonsUserFactory.create_sync(
+        id="oidc|AAF|migrated",
+        email="new@example.com",
+        email_verified=True,
+        account_type=BiocommonsUserAccountType.AUTH0,
+    )
+    if source == "export":
+        record = normalize_exported_user(ExportedUser(
+            user_id=user.id,
+            email="old@example.edu.au",
+            email_verified=False,
+            username="institutional_username",
+            metadata_username=user.username,
+            updated_at="2024-01-01T12:00:00+00:00",
+            account_type=BiocommonsUserAccountType.AUTH0,
+            aaf_only=False,
+            aaf_registration_complete=True,
+        ))
+    else:
+        record = normalize_auth0_user(Auth0UserDataFactory.build(
+            user_id=user.id,
+            email="old@example.edu.au",
+            email_verified=False,
+            username="institutional_username",
+            app_metadata=Auth0ReadAppMetadata(
+                username=user.username,
+                account_type=BiocommonsUserAccountType.AUTH0,
+                aaf_only=False,
+                aaf_registration_complete=True,
+            ),
+        ))
+
+    assert record.account_type == BiocommonsUserAccountType.AUTH0
+    result = sync_one_user(test_db_session, record, auth0_client=MagicMock())
+
+    assert result.action == UserSyncAction.SKIPPED_UNCHANGED
+    assert user.email == "new@example.com"
+    assert user.email_verified is True
 
 
 def test_normalize_exported_user_infers_aaf_type_from_aaf_only_metadata():

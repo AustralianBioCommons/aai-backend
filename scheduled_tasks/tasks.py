@@ -102,7 +102,10 @@ class ExportedUser(BaseModel):
     def _infer_aaf_account_type(self) -> "ExportedUser":
         if (
             self.account_type == BiocommonsUserAccountType.AUTH0
-            and (self.aaf_only is True or self.aaf_registration_complete is True)
+            and (
+                self.aaf_only is True
+                or (self.aaf_only is None and self.aaf_registration_complete is True)
+            )
         ):
             self.account_type = BiocommonsUserAccountType.AAF
         return self
