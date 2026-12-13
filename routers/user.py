@@ -669,7 +669,16 @@ async def update_name(
     user: Annotated[SessionUser, Depends(get_session_user)],
     auth0_client: Annotated[Auth0Client, Depends(get_auth0_client)],
 ):
-    """Update the first name and last name for the current user."""
+    """Update the current user's first and last name.
+
+    The permission check blocks edits for AAF accounts because the federation
+    manages their names. Auth0 accounts with a database primary identity use
+    the standard Auth0 name fields.
+
+    If a migrated Auth0 account retains an AAF primary identity, its root name
+    fields are read-only. Save the name in ``user_metadata.profile_name`` so
+    ``/me/profile`` can display it.
+    """
     # Update picture with Auth0 avatar using initials (ASCII only)
     first_initial = next((c.lower() for c in payload.first_name if c.isascii() and c.isalpha()), None)
     last_initial = next((c.lower() for c in payload.last_name if c.isascii() and c.isalpha()), None)
