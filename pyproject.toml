@@ -6,24 +6,24 @@ readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "alembic>=1.18.5",
-    "fastapi[standard]>=0.139.0",
+    "fastapi[standard]>=0.141.1",
     # Security floor for CVE-2026-26007 (subgroup validation for SECT curves)
     "cryptography>=50.0",
     "httpx>=0.28.1",
     "psycopg[binary]>=3.3.4",
     "email-validator~=2.3",
-    "pydantic-settings>=2.14.2",
-    "pyjwt[crypto]>=2.15.0",
-    "sqlmodel>=0.0.39",
+    "pydantic-settings~=2.16",
+    "pyjwt[crypto]~=2.15",
+    "sqlmodel>=0.0.50",
     "boto3>=1.43.45",
-    "authlib>=1.6.11",
+    "authlib~=1.9",
     "itsdangerous>=2.2.0",
     "prometheus-fastapi-instrumentator>=8.0.2",
     "apscheduler[redis,sqlalchemy]~=3.11",
-    "loguru>=0.7.3",
+    "loguru>=0.8.0",
     "cachetools~=7.1",
     "typer>=0.26.8",
-    "starlette-admin>=0.16.1",
+    "starlette-admin>=0.17.1,<1.0",
     # Security floor for CVE-2026-27199 (safe_join Windows device names)
     "werkzeug>=3.1.8",
     # Security floor for CVE-2026-40347 / CVE-2026-42561 (multipart DoS) and
@@ -32,7 +32,7 @@ dependencies = [
     # Security floor for emSign certificate issue
     "certifi>=2026.10.19",
     # Security floor for CVE-2026-63374
-    "anyio>=4.14.2",
+    "anyio~=4.16",
 ]
 
 [project.optional-dependencies]
@@ -50,6 +50,7 @@ dev = [
     "mimesis~=18.0",
     "moto>=5.0.5",
     "faker>=40.4.0",
+    "virtualenv>=21.17.3"
 ]
 
 [tool.uv]
